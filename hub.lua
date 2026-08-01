@@ -1,4 +1,4 @@
--- neked hub v2 | windui
+-- neked hub v3 | windui
 -- unload: getgenv().NekedUnload()
 
 if getgenv().NekedUnload then pcall(getgenv().NekedUnload) end
@@ -22,6 +22,19 @@ local function add(c) conns[#conns+1] = c return c end
 local function root() local c = plr.Character return c and c:FindFirstChild("HumanoidRootPart") end
 local function hum()  local c = plr.Character return c and c:FindFirstChildOfClass("Humanoid") end
 local function notify(t, c) WindUI:Notify({ Title = t, Content = c, Duration = 4 }) end
+
+-- executor funcs
+local fti = firetouchinterest or (getgenv and getgenv().firetouchinterest)
+local hasFti = typeof(fti) == "function"
+
+-- fires a touch between two parts without moving anywhere
+local function touch(a, b)
+	if not (hasFti and a and b) then return false end
+	pcall(fti, a, b, 0)
+	pcall(fti, a, b, 1)
+	pcall(fti, a, b, 0)
+	return true
+end
 
 -- STATE
 local st = {
@@ -48,6 +61,7 @@ local st = {
 
 local keys = {}
 local anchor = nil
+local moveBusy = false
 
 -- PLAYER MODS
 add(RS.Heartbeat:Connect(function()
@@ -194,8 +208,8 @@ local function allowedStep(dt)
 	return math.max(ws, 16) * dt * 2.2 + 3
 end
 
-local busy = function()
-	return st.flingBusy or st.orbit or (_G.NekedTpBusy == true)
+local function busy()
+	return st.flingBusy or st.orbit or moveBusy or (_G.NekedTpBusy == true)
 end
 
 local function hardLock(dt)
@@ -243,7 +257,7 @@ add(plr.CharacterAdded:Connect(function(c)
 end))
 if hum() and st.af then lockStates(hum()) end
 
--- safe teleport helper
+-- instant tp (used only where it is safe)
 local function tpTo(cf)
 	local hrp = root() if not hrp then return end
 	_G.NekedTpBusy = true
@@ -253,6 +267,43 @@ local function tpTo(cf)
 		anchor = nil
 		_G.NekedTpBusy = false
 	end)
+end
+
+-- smooth move, looks like normal flying, no anticheat kick
+-- speed in studs/sec, stops when close enough or timeout
+local function moveTo(pos, speed, stopDist, timeout)
+	local hrp = root() if not hrp then return false end
+	speed = speed or 60
+	stopDist = stopDist or 3
+	timeout = timeout or 10
+
+	moveBusy = true
+	anchor = nil
+	local h = hum()
+	local wasPS = h and h.PlatformStand
+	if h and not st.flying then h.PlatformStand = true end
+
+	local t0 = os.clock()
+	local ok = false
+	while true do
+		local dt = RS.Heartbeat:Wait()
+		hrp = root()
+		if not hrp then break end
+		local d = pos - hrp.Position
+		local dist = d.Magnitude
+		if dist <= stopDist then ok = true break end
+		if os.clock() - t0 > timeout then break end
+		local step = math.min(dist, speed * dt)
+		local nextPos = hrp.Position + d.Unit * step
+		hrp.CFrame = CFrame.lookAt(nextPos, nextPos + Vector3.new(d.X, 0, d.Z).Unit)
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+	end
+
+	if h and not st.flying then h.PlatformStand = wasPS or false end
+	anchor = nil
+	moveBusy = false
+	return ok
 end
 
 -- FLING
@@ -318,7 +369,7 @@ local function flingAll()
 	end
 end
 
--- SPIN (fixed: cframe only, no physics, camera untouched)
+-- SPIN (cframe only, no physics)
 local spinAngle = 0
 add(RS.Heartbeat:Connect(function(dt)
 	if not st.spin then return end
@@ -337,7 +388,7 @@ local function setSpin(on)
 	anchor = nil
 end
 
--- ORBIT target
+-- ORBIT
 local orbitAngle = 0
 add(RS.Heartbeat:Connect(function(dt)
 	if not st.orbit then return end
@@ -351,7 +402,7 @@ add(RS.Heartbeat:Connect(function(dt)
 	hrp.AssemblyLinearVelocity = Vector3.zero
 end))
 
--- ESP (drawing api + gui fallback)
+-- ESP
 local hasDrawing = (typeof(Drawing) == "table" or typeof(Drawing) == "userdata")
 
 local espFolder = Instance.new("Folder")
@@ -423,7 +474,6 @@ local function buildEsp(p)
 		end
 	end
 	if not d.line then
-		-- gui fallback line
 		d.frame = Instance.new("Frame")
 		d.frame.AnchorPoint = Vector2.new(0.5, 0.5)
 		d.frame.BorderSizePixel = 0
@@ -444,10 +494,7 @@ end
 
 local function espHookPlayer(p)
 	if p == plr then return end
-	add(p.CharacterAdded:Connect(function()
-		task.wait(1)
-		buildEsp(p)
-	end))
+	add(p.CharacterAdded:Connect(function() task.wait(1) buildEsp(p) end))
 end
 for _, p in ipairs(Players:GetPlayers()) do espHookPlayer(p) end
 add(Players.PlayerAdded:Connect(espHookPlayer))
@@ -493,7 +540,6 @@ add(RS.RenderStepped:Connect(function()
 			if head and d.bb.Adornee ~= head then d.bb.Adornee = head end
 		end
 
-		-- tracers
 		local show = e.tracer and alive
 		local sp, on
 		if show then sp, on = cam:WorldToViewportPoint(hrp.Position) end
@@ -582,7 +628,6 @@ local function setXray(on)
 	end
 end
 
--- fps boost keeps a backup so graphics can be restored
 local gfxCache = { mat = {}, refl = {}, tex = {}, part = {} }
 local gfxStripped = false
 
@@ -695,10 +740,13 @@ local isMM2 = (game.PlaceId == MM2_ID)
 local mm2 = {
 	esp = false,
 	espChams = true,
-	coinFarm = false, coinDelay = 0.12, coinReturn = true,
+	coinFarm = false,
+	coinMode = "Touch (safest)",
+	coinSpeed = 55,
+	coinDelay = 0.08,
+	coinReturn = true,
 	autoGun = false,
-	killAura = false, auraRange = 18,
-	silentAim = false,
+	killAura = false, auraRange = 22, auraDelay = 0.2,
 	notifyRoles = false,
 	data = {},
 	lastRole = "",
@@ -722,13 +770,114 @@ end
 local function mm2Role(p)
 	if hasItem(p, "Knife") then return "Murderer" end
 	if hasItem(p, "Gun") then
-		-- sheriff spawns with gun, innocent who picks it up is hero
 		if p:GetAttribute("PickedGun") then return "Hero" end
 		return "Sheriff"
 	end
 	return "Innocent"
 end
 
+-- equips a tool from backpack and returns it from the character
+local function equip(name)
+	local c = plr.Character
+	local h = hum()
+	if not (c and h) then return nil end
+	local tool = c:FindFirstChild(name)
+	if tool then return tool end
+	local bp = plr:FindFirstChildOfClass("Backpack")
+	local b = bp and bp:FindFirstChild(name)
+	if b then
+		pcall(function() h:EquipTool(b) end)
+		local t0 = os.clock()
+		while os.clock() - t0 < 1 do
+			tool = c:FindFirstChild(name)
+			if tool then return tool end
+			task.wait(0.05)
+		end
+	end
+	return c:FindFirstChild(name)
+end
+
+-- fires the stab remote (works even without swinging)
+local function stabRemote(knife)
+	if not knife then return false end
+	local done = false
+	if knife:FindFirstChild("Stab") then
+		done = pcall(function() knife.Stab:FireServer("Slash") end)
+	end
+	if not done then
+		for _, r in ipairs(knife:GetDescendants()) do
+			if r:IsA("RemoteEvent") then
+				if pcall(function() r:FireServer("Slash") end) then done = true end
+			end
+		end
+	end
+	return done
+end
+
+-- the way popular mm2 scripts kill: stab remote + fake touch, no teleport
+local function killPlayer(p)
+	if p == plr then return false end
+	local knife = equip("Knife")
+	if not knife then return false, "no knife" end
+	local handle = knife:FindFirstChild("Handle") or knife:FindFirstChildWhichIsA("BasePart")
+	local c = p.Character
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	if not (c and h and h.Health > 0 and handle) then return false, "no target" end
+
+	local parts = {}
+	for _, n in ipairs({ "HumanoidRootPart", "Torso", "UpperTorso", "Head", "LowerTorso" }) do
+		local part = c:FindFirstChild(n)
+		if part then table.insert(parts, part) end
+	end
+	if #parts == 0 then return false, "no parts" end
+
+	if hasFti then
+		-- 3 tries, remote first then touch, same order as public scripts
+		for _ = 1, 3 do
+			stabRemote(knife)
+			for _, part in ipairs(parts) do touch(part, handle) end
+			RS.Heartbeat:Wait()
+			if h.Health <= 0 then return true end
+		end
+		return h.Health <= 0
+	end
+
+	-- no firetouchinterest, fall back to short physical contact
+	local hrp = root()
+	local t = c:FindFirstChild("HumanoidRootPart")
+	if not (hrp and t) then return false end
+	local home = hrp.CFrame
+	moveBusy = true
+	for _ = 1, 6 do
+		hrp = root() if not hrp then break end
+		hrp.CFrame = t.CFrame * CFrame.new(0, 0, 1.2)
+		stabRemote(knife)
+		RS.Heartbeat:Wait()
+		if h.Health <= 0 then break end
+	end
+	if root() then root().CFrame = home end
+	moveBusy = false
+	anchor = nil
+	return h.Health <= 0
+end
+
+-- gun shot, no movement needed
+local function shootAt(pos)
+	local g = equip("Gun")
+	if not g then return false end
+	local ok = pcall(function()
+		g.KnifeLocal.CreateBeam.RemoteFunction:InvokeServer(1, pos, "AH2")
+	end)
+	if ok then return true end
+	for _, r in ipairs(g:GetDescendants()) do
+		if r:IsA("RemoteFunction") then
+			if pcall(function() r:InvokeServer(1, pos, "AH2") end) then return true end
+		end
+	end
+	return false
+end
+
+-- esp
 local function mm2Clear(p)
 	local d = mm2.data[p]
 	if not d then return end
@@ -826,7 +975,6 @@ add(RS.RenderStepped:Connect(function()
 	end
 end))
 
--- role change notify
 task.spawn(function()
 	while task.wait(1) do
 		if isMM2 and mm2.notifyRoles then
@@ -871,24 +1019,73 @@ local function mm2Coins()
 	return t
 end
 
-task.spawn(function()
-	while task.wait(0.2) do
-		if mm2.coinFarm then
-			local hrp = root()
-			if hrp then
-				local home = hrp.CFrame
-				local list = mm2Coins()
-				for _, coin in ipairs(list) do
-					if not mm2.coinFarm then break end
-					hrp = root() if not hrp then break end
-					if coin and coin.Parent then
-						tpTo(coin.CFrame)
-						task.wait(mm2.coinDelay)
-					end
-				end
-				if mm2.coinReturn and root() then tpTo(home) end
-				if #list == 0 then task.wait(2) end
+-- nearest first so the route looks natural and is short
+local function sortByPath(list, from)
+	local out = {}
+	local pool = table.clone(list)
+	local cur = from
+	while #pool > 0 do
+		local bi, bd = 1, math.huge
+		for i, v in ipairs(pool) do
+			local d = (v.Position - cur).Magnitude
+			if d < bd then bd, bi = d, i end
+		end
+		cur = pool[bi].Position
+		table.insert(out, table.remove(pool, bi))
+	end
+	return out
+end
+
+-- collects one coin without moving, needs firetouchinterest
+local function touchCoin(coin)
+	local c = plr.Character
+	if not (c and coin) then return false end
+	local ok = false
+	for _, n in ipairs({ "HumanoidRootPart", "Torso", "UpperTorso", "Head", "Left Leg", "LeftFoot" }) do
+		local part = c:FindFirstChild(n)
+		if part and touch(part, coin) then ok = true end
+	end
+	return ok
+end
+
+local function farmOnce()
+	local hrp = root() if not hrp then return 0 end
+	local list = mm2Coins()
+	if #list == 0 then return 0 end
+	local got = 0
+
+	if mm2.coinMode == "Touch (safest)" and hasFti then
+		-- no movement at all, anticheat sees nothing
+		for _, coin in ipairs(list) do
+			if coin and coin.Parent then
+				touchCoin(coin)
+				got += 1
+				task.wait(mm2.coinDelay)
 			end
+		end
+		return got
+	end
+
+	-- smooth flight, speed is limited so the server sees normal movement
+	local home = hrp.CFrame
+	local route = sortByPath(list, hrp.Position)
+	for _, coin in ipairs(route) do
+		if not (coin and coin.Parent) then continue end
+		if mm2.coinFarm == false and got > 0 then break end
+		moveTo(coin.Position + Vector3.new(0, 1, 0), mm2.coinSpeed, 2.5, 8)
+		if hasFti then touchCoin(coin) end
+		got += 1
+		task.wait(mm2.coinDelay)
+	end
+	if mm2.coinReturn then moveTo(home.Position, mm2.coinSpeed, 3, 10) end
+	return got
+end
+
+task.spawn(function()
+	while task.wait(0.3) do
+		if mm2.coinFarm then
+			local n = farmOnce()
+			if n == 0 then task.wait(2) end
 		end
 	end
 end)
@@ -904,56 +1101,38 @@ local function gunDrop()
 	end
 end
 
+local function grabGun()
+	local g = gunDrop()
+	if not g then return false end
+	local c = plr.Character
+	if hasFti and c then
+		for _, n in ipairs({ "HumanoidRootPart", "Torso", "UpperTorso", "Head" }) do
+			local part = c:FindFirstChild(n)
+			if part then touch(part, g) end
+		end
+		task.wait(0.3)
+		if hasItem(plr, "Gun") then plr:SetAttribute("PickedGun", true) return true end
+	end
+	local hrp = root() if not hrp then return false end
+	local home = hrp.Position
+	moveTo(g.Position + Vector3.new(0, 1, 0), 60, 2.5, 8)
+	task.wait(0.3)
+	plr:SetAttribute("PickedGun", true)
+	moveTo(home, 60, 3, 8)
+	return true
+end
+
 task.spawn(function()
-	while task.wait(0.4) do
+	while task.wait(0.5) do
 		if mm2.autoGun and not hasItem(plr, "Gun") and not hasItem(plr, "Knife") then
-			local g = gunDrop()
-			if g then
-				local hrp = root()
-				if hrp then
-					local home = hrp.CFrame
-					tpTo(g.CFrame)
-					task.wait(0.35)
-					plr:SetAttribute("PickedGun", true)
-					tpTo(home)
-				end
-			end
+			pcall(grabGun)
 		end
 	end
 end)
 
--- knife stab (fires every remote inside the knife)
-local function stab()
-	local c = plr.Character
-	local k = c and c:FindFirstChild("Knife")
-	if not k then return false end
-	for _, r in ipairs(k:GetDescendants()) do
-		if r:IsA("RemoteEvent") then pcall(function() r:FireServer("Slash") end) end
-		if r:IsA("RemoteFunction") then pcall(function() r:InvokeServer("Slash") end) end
-	end
-	return true
-end
-
--- gun shot
-local function shootAt(pos)
-	local c = plr.Character
-	local g = c and c:FindFirstChild("Gun")
-	if not g then return false end
-	local ok = pcall(function()
-		g.KnifeLocal.CreateBeam.RemoteFunction:InvokeServer(1, pos, "AH2")
-	end)
-	if ok then return true end
-	for _, r in ipairs(g:GetDescendants()) do
-		if r:IsA("RemoteFunction") then
-			if pcall(function() r:InvokeServer(1, pos, "AH2") end) then return true end
-		end
-	end
-	return false
-end
-
--- kill aura (murderer)
+-- kill aura, no teleport when firetouchinterest exists
 task.spawn(function()
-	while task.wait(0.15) do
+	while task.wait(0.1) do
 		if mm2.killAura and hasItem(plr, "Knife") then
 			local hrp = root()
 			if hrp then
@@ -962,17 +1141,12 @@ task.spawn(function()
 					local c = p.Character
 					local t = c and c:FindFirstChild("HumanoidRootPart")
 					local h = c and c:FindFirstChildOfClass("Humanoid")
-					if t and h and h.Health > 0 then
-						if (t.Position - hrp.Position).Magnitude <= mm2.auraRange then
-							local home = hrp.CFrame
-							tpTo(t.CFrame * CFrame.new(0, 0, 1.5))
-							task.wait(0.08)
-							stab()
-							task.wait(0.08)
-							if root() then tpTo(home) end
-						end
+					if t and h and h.Health > 0
+						and (t.Position - hrp.Position).Magnitude <= mm2.auraRange then
+						pcall(killPlayer, p)
 					end
 				end
+				task.wait(mm2.auraDelay)
 			end
 		end
 	end
@@ -997,9 +1171,14 @@ WindUI:Notify({ Title = "Neked Hub", Content = "loaded. Insert - open/close", Du
 -- MAIN
 local MainTab = Window:Tab({ Title = "Main", Icon = "house" })
 MainTab:Paragraph({
-	Title = "Neked Hub v2",
+	Title = "Neked Hub v3",
 	Desc = "Insert - open/close ui. F - click tp (if enabled)." ..
 		(isMM2 and " MM2 detected, mm2 tab is active." or " mm2 tab works only in Murder Mystery 2."),
+})
+MainTab:Paragraph({
+	Title = "Executor check",
+	Desc = "firetouchinterest: " .. (hasFti and "yes" or "NO (some mm2 funcs will use movement)") ..
+		" | Drawing: " .. (hasDrawing and "yes" or "no"),
 })
 MainTab:Button({ Title = "Rejoin server", Icon = "refresh-cw",
 	Callback = function() TPS:Teleport(game.PlaceId, plr) end })
@@ -1033,8 +1212,7 @@ PlayerTab:Slider({ Title = "Gravity value", Step = 1,
 PlayerTab:Section({ Title = "Abilities" })
 PlayerTab:Toggle({ Title = "Infinite jump", Value = false, Callback = function(v) st.infJump = v end })
 PlayerTab:Toggle({ Title = "Noclip", Value = false, Callback = function(v) st.noclip = v end })
-PlayerTab:Toggle({ Title = "Anti void", Desc = "tp up before falling out of map", Value = false,
-	Callback = function(v) st.antiVoid = v end })
+PlayerTab:Toggle({ Title = "Anti void", Value = false, Callback = function(v) st.antiVoid = v end })
 
 -- FLY
 local FlyTab = Window:Tab({ Title = "Fly", Icon = "plane" })
@@ -1048,7 +1226,7 @@ FlyTab:Slider({ Title = "Boost multiplier", Step = 0.5,
 -- TROLL
 local TrollTab = Window:Tab({ Title = "Troll", Icon = "skull" })
 TrollTab:Section({ Title = "Antifling" })
-TrollTab:Toggle({ Title = "Antifling EXTREME", Desc = "on by default", Value = true,
+TrollTab:Toggle({ Title = "Antifling EXTREME", Value = true,
 	Callback = function(v) st.af = v anchor = nil if v then local h = hum() if h then lockStates(h) end end end })
 
 TrollTab:Section({ Title = "Fling" })
@@ -1067,7 +1245,7 @@ TrollTab:Button({ Title = "FLING ALL", Icon = "tornado",
 	Callback = function() task.spawn(flingAll) end })
 
 TrollTab:Section({ Title = "Movement troll" })
-TrollTab:Toggle({ Title = "Spin", Desc = "cframe spin, no physics blur", Value = false, Callback = setSpin })
+TrollTab:Toggle({ Title = "Spin", Value = false, Callback = setSpin })
 TrollTab:Slider({ Title = "Spin speed", Step = 1,
 	Value = { Min = 1, Max = 40, Default = 6 }, Callback = function(v) st.spinSpeed = v end })
 TrollTab:Toggle({ Title = "Orbit target", Value = false,
@@ -1076,21 +1254,26 @@ TrollTab:Slider({ Title = "Orbit radius", Step = 1,
 	Value = { Min = 3, Max = 40, Default = 8 }, Callback = function(v) st.orbitRadius = v end })
 TrollTab:Slider({ Title = "Orbit speed", Step = 1,
 	Value = { Min = 1, Max = 20, Default = 4 }, Callback = function(v) st.orbitSpeed = v end })
-TrollTab:Button({ Title = "Bring me to target", Icon = "move",
+TrollTab:Button({ Title = "Fly to target (smooth)", Icon = "move",
 	Callback = function()
 		local p = st.target and byName(st.target)
 		local t = p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-		if t then tpTo(t.CFrame * CFrame.new(0, 0, 3)) end
+		if t then task.spawn(moveTo, t.Position, 80, 4, 15) end
 	end })
 
 -- TELEPORT
 local TpTab = Window:Tab({ Title = "Teleport", Icon = "map-pin" })
 TpTab:Toggle({ Title = "Click TP (press F)", Value = false, Callback = function(v) st.clickTp = v end })
+local tpSmooth = false
+TpTab:Toggle({ Title = "Smooth mode (no anticheat kick)", Value = false,
+	Callback = function(v) tpSmooth = v end })
 local tpDrop = TpTab:Dropdown({ Title = "Teleport to player", Values = playerNames(), Value = nil,
 	Callback = function(v)
 		local p = byName(v)
 		local t = p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-		if t then tpTo(t.CFrame * CFrame.new(0, 0, 4)) end
+		if not t then return end
+		if tpSmooth then task.spawn(moveTo, t.Position, 80, 4, 15)
+		else tpTo(t.CFrame * CFrame.new(0, 0, 4)) end
 	end })
 TpTab:Button({ Title = "Refresh players", Icon = "refresh-cw",
 	Callback = function() pcall(function() tpDrop:Refresh(playerNames()) end) end })
@@ -1110,7 +1293,11 @@ TpTab:Button({ Title = "Save current position", Icon = "bookmark",
 		notify("waypoint", "saved: " .. wpName)
 	end })
 wpDrop = TpTab:Dropdown({ Title = "Go to waypoint", Values = {}, Value = nil,
-	Callback = function(v) if st.waypoints[v] then tpTo(st.waypoints[v]) end end })
+	Callback = function(v)
+		local cf = st.waypoints[v]
+		if not cf then return end
+		if tpSmooth then task.spawn(moveTo, cf.Position, 80, 3, 20) else tpTo(cf) end
+	end })
 
 -- VISUALS
 local VisTab = Window:Tab({ Title = "Visuals", Icon = "eye" })
@@ -1128,9 +1315,6 @@ VisTab:Toggle({ Title = "Team color", Value = false, Callback = function(v) st.e
 VisTab:Colorpicker({ Title = "ESP color", Default = Color3.fromRGB(180, 90, 255),
 	Callback = function(c) st.espColor = c end })
 VisTab:Button({ Title = "Rebuild ESP", Icon = "refresh-cw", Callback = espRefresh })
-VisTab:Paragraph({ Title = "Tracers info",
-	Desc = hasDrawing and "Drawing API found, tracers are native."
-		or "No Drawing API, using gui fallback lines." })
 
 VisTab:Section({ Title = "World" })
 VisTab:Toggle({ Title = "Fullbright", Value = false, Callback = function(v) setFullbright(v) end })
@@ -1144,7 +1328,7 @@ local qLevel = 0
 VisTab:Slider({ Title = "Quality level (0 = do not touch)", Step = 1,
 	Value = { Min = 0, Max = 21, Default = 0 }, Callback = function(v) qLevel = v end })
 VisTab:Button({ Title = "FPS boost (strip graphics)", Icon = "gauge",
-	Callback = function() fpsBoost(qLevel) notify("fps boost", "applied, restore button below") end })
+	Callback = function() fpsBoost(qLevel) notify("fps boost", "applied") end })
 VisTab:Button({ Title = "Restore graphics", Icon = "undo-2",
 	Callback = function() restoreGfx() notify("graphics", "restored") end })
 
@@ -1153,18 +1337,18 @@ local MM2Tab = Window:Tab({ Title = "MM2", Icon = "knife" })
 
 MM2Tab:Paragraph({
 	Title = isMM2 and "Murder Mystery 2 detected" or "Not in MM2",
-	Desc = isMM2 and "all functions are active."
+	Desc = isMM2 and "all functions are active. no instant teleports are used here."
 		or "you are not in Murder Mystery 2, these functions will do nothing.",
 })
 
 MM2Tab:Section({ Title = "Role ESP" })
-MM2Tab:Toggle({ Title = "Role ESP", Desc = "red - murderer, blue - sheriff, green - innocent", Value = false,
+MM2Tab:Toggle({ Title = "Role ESP", Desc = "red murderer, blue sheriff, yellow hero, green innocent", Value = false,
 	Callback = function(v) mm2.esp = v if v then mm2Refresh() end end })
 MM2Tab:Toggle({ Title = "Chams", Value = true, Callback = function(v) mm2.espChams = v end })
 MM2Tab:Toggle({ Title = "Notify roles on round start", Value = false,
 	Callback = function(v) mm2.notifyRoles = v end })
 MM2Tab:Button({ Title = "Rebuild MM2 ESP", Icon = "refresh-cw", Callback = mm2Refresh })
-MM2Tab:Button({ Title = "Who is who (print roles)", Icon = "list",
+MM2Tab:Button({ Title = "Who is who", Icon = "list",
 	Callback = function()
 		local m, s = findRole("Murderer"), findRole("Sheriff")
 		notify("MM2 roles",
@@ -1173,24 +1357,23 @@ MM2Tab:Button({ Title = "Who is who (print roles)", Icon = "list",
 	end })
 
 MM2Tab:Section({ Title = "Coins" })
+MM2Tab:Dropdown({ Title = "Farm mode",
+	Desc = "Touch does not move you at all, Fly moves at a legit speed",
+	Values = { "Touch (safest)", "Fly (legit movement)" }, Value = "Touch (safest)",
+	Callback = function(v) mm2.coinMode = v end })
 MM2Tab:Toggle({ Title = "Auto farm coins", Value = false,
 	Callback = function(v) mm2.coinFarm = v end })
-MM2Tab:Slider({ Title = "Coin delay", Step = 0.02,
-	Value = { Min = 0.04, Max = 1, Default = 0.12 }, Callback = function(v) mm2.coinDelay = v end })
-MM2Tab:Toggle({ Title = "Return to start position", Value = true,
+MM2Tab:Slider({ Title = "Fly speed (studs/sec)", Step = 5,
+	Value = { Min = 20, Max = 200, Default = 55 }, Callback = function(v) mm2.coinSpeed = v end })
+MM2Tab:Slider({ Title = "Delay between coins", Step = 0.02,
+	Value = { Min = 0.02, Max = 1, Default = 0.08 }, Callback = function(v) mm2.coinDelay = v end })
+MM2Tab:Toggle({ Title = "Return to start (fly mode)", Value = true,
 	Callback = function(v) mm2.coinReturn = v end })
 MM2Tab:Button({ Title = "Collect all coins once", Icon = "coins",
 	Callback = function()
 		task.spawn(function()
-			local hrp = root() if not hrp then return end
-			local home = hrp.CFrame
-			local list = mm2Coins()
-			if #list == 0 then notify("coins", "no coins found") return end
-			for _, coin in ipairs(list) do
-				if coin and coin.Parent then tpTo(coin.CFrame) task.wait(mm2.coinDelay) end
-			end
-			tpTo(home)
-			notify("coins", "collected " .. #list)
+			local n = farmOnce()
+			notify("coins", n > 0 and ("done, " .. n .. " coins") or "no coins found")
 		end)
 	end })
 
@@ -1199,15 +1382,8 @@ MM2Tab:Toggle({ Title = "Auto grab dropped gun", Value = false,
 	Callback = function(v) mm2.autoGun = v end })
 MM2Tab:Button({ Title = "Grab gun now", Icon = "crosshair",
 	Callback = function()
-		local g = gunDrop()
-		if not g then notify("gun", "no dropped gun") return end
 		task.spawn(function()
-			local hrp = root() if not hrp then return end
-			local home = hrp.CFrame
-			tpTo(g.CFrame)
-			task.wait(0.4)
-			plr:SetAttribute("PickedGun", true)
-			tpTo(home)
+			if not grabGun() then notify("gun", "no dropped gun") end
 		end)
 	end })
 MM2Tab:Button({ Title = "Shoot murderer", Icon = "target",
@@ -1219,69 +1395,57 @@ MM2Tab:Button({ Title = "Shoot murderer", Icon = "target",
 	end })
 
 MM2Tab:Section({ Title = "Murderer" })
-MM2Tab:Toggle({ Title = "Kill aura", Desc = "only works while holding the knife", Value = false,
+MM2Tab:Toggle({ Title = "Kill aura", Desc = "needs the knife, uses touch not teleport", Value = false,
 	Callback = function(v) mm2.killAura = v end })
 MM2Tab:Slider({ Title = "Aura range", Step = 1,
-	Value = { Min = 5, Max = 60, Default = 18 }, Callback = function(v) mm2.auraRange = v end })
+	Value = { Min = 5, Max = 200, Default = 22 }, Callback = function(v) mm2.auraRange = v end })
+MM2Tab:Slider({ Title = "Aura delay", Step = 0.05,
+	Value = { Min = 0.05, Max = 1, Default = 0.2 }, Callback = function(v) mm2.auraDelay = v end })
 MM2Tab:Button({ Title = "Kill sheriff", Icon = "swords",
 	Callback = function()
-		local s = findRole("Sheriff") or findRole("Hero")
-		local t = s and s.Character and s.Character:FindFirstChild("HumanoidRootPart")
-		if not t then notify("mm2", "no sheriff") return end
 		task.spawn(function()
-			local hrp = root() if not hrp then return end
-			local home = hrp.CFrame
-			tpTo(t.CFrame * CFrame.new(0, 0, 1.5))
-			task.wait(0.1)
-			if not stab() then notify("mm2", "you have no knife") end
-			task.wait(0.1)
-			tpTo(home)
+			local s = findRole("Sheriff") or findRole("Hero")
+			if not s then notify("mm2", "no sheriff") return end
+			local ok, why = killPlayer(s)
+			notify("mm2", ok and ("killed " .. s.DisplayName) or (why or "failed"))
 		end)
 	end })
-MM2Tab:Button({ Title = "Kill all", Icon = "skull",
+MM2Tab:Button({ Title = "KILL ALL", Icon = "skull",
 	Callback = function()
 		task.spawn(function()
-			if not hasItem(plr, "Knife") then notify("mm2", "you have no knife") return end
-			local hrp = root() if not hrp then return end
-			local home = hrp.CFrame
+			if not (hasItem(plr, "Knife")) then notify("mm2", "you have no knife") return end
+			local killed = 0
 			for _, p in ipairs(Players:GetPlayers()) do
 				if p == plr then continue end
-				local t = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
 				local h = p.Character and p.Character:FindFirstChildOfClass("Humanoid")
-				if t and h and h.Health > 0 then
-					tpTo(t.CFrame * CFrame.new(0, 0, 1.5))
-					task.wait(0.12)
-					stab()
+				if h and h.Health > 0 then
+					local ok = killPlayer(p)
+					if ok then killed += 1 end
 					task.wait(0.12)
 				end
 			end
-			tpTo(home)
+			notify("mm2", "killed " .. killed .. " players")
 		end)
 	end })
 
-MM2Tab:Section({ Title = "Teleports" })
-MM2Tab:Button({ Title = "TP to murderer", Icon = "map-pin",
+MM2Tab:Section({ Title = "Movement" })
+MM2Tab:Button({ Title = "Fly to murderer", Icon = "map-pin",
 	Callback = function()
 		local m = findRole("Murderer")
 		local t = m and m.Character and m.Character:FindFirstChild("HumanoidRootPart")
-		if t then tpTo(t.CFrame * CFrame.new(0, 0, 5)) else notify("mm2", "no murderer") end
+		if t then task.spawn(moveTo, t.Position, 70, 5, 20) else notify("mm2", "no murderer") end
 	end })
-MM2Tab:Button({ Title = "TP to sheriff", Icon = "map-pin",
+MM2Tab:Button({ Title = "Fly to sheriff", Icon = "map-pin",
 	Callback = function()
 		local s = findRole("Sheriff") or findRole("Hero")
 		local t = s and s.Character and s.Character:FindFirstChild("HumanoidRootPart")
-		if t then tpTo(t.CFrame * CFrame.new(0, 0, 5)) else notify("mm2", "no sheriff") end
+		if t then task.spawn(moveTo, t.Position, 70, 5, 20) else notify("mm2", "no sheriff") end
 	end })
-MM2Tab:Button({ Title = "Safe spot (high up)", Icon = "arrow-up",
+MM2Tab:Button({ Title = "Fly up (safe spot)", Icon = "arrow-up",
 	Callback = function()
 		local hrp = root() if not hrp then return end
-		tpTo(CFrame.new(hrp.Position + Vector3.new(0, 350, 0)))
+		task.spawn(moveTo, hrp.Position + Vector3.new(0, 200, 0), 60, 4, 20)
 		notify("mm2", "turn on fly so you do not fall")
-	end })
-MM2Tab:Button({ Title = "Hide under map", Icon = "arrow-down",
-	Callback = function()
-		local hrp = root() if not hrp then return end
-		tpTo(CFrame.new(hrp.Position - Vector3.new(0, 60, 0)))
 	end })
 
 -- MISC
