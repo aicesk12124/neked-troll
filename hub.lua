@@ -1,18 +1,17 @@
--- neked hub | windui
+-- neked hub v2 | windui
 -- unload: getgenv().NekedUnload()
 
 if getgenv().NekedUnload then pcall(getgenv().NekedUnload) end
 
 local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
 
-local Players   = game:GetService("Players")
-local UIS       = game:GetService("UserInputService")
-local RS        = game:GetService("RunService")
-local Light     = game:GetService("Lighting")
-local TPS       = game:GetService("TeleportService")
-local HTTP      = game:GetService("HttpService")
-local StarterGui= game:GetService("StarterGui")
-local VU        = game:GetService("VirtualUser")
+local Players    = game:GetService("Players")
+local UIS        = game:GetService("UserInputService")
+local RS         = game:GetService("RunService")
+local Light      = game:GetService("Lighting")
+local TPS        = game:GetService("TeleportService")
+local HTTP       = game:GetService("HttpService")
+local VU         = game:GetService("VirtualUser")
 
 local plr   = Players.LocalPlayer
 local cam   = workspace.CurrentCamera
@@ -22,25 +21,24 @@ local conns = {}
 local function add(c) conns[#conns+1] = c return c end
 local function root() local c = plr.Character return c and c:FindFirstChild("HumanoidRootPart") end
 local function hum()  local c = plr.Character return c and c:FindFirstChildOfClass("Humanoid") end
-local function notify(t, c)
-	WindUI:Notify({ Title = t, Content = c, Duration = 4 })
-end
+local function notify(t, c) WindUI:Notify({ Title = t, Content = c, Duration = 4 }) end
 
 -- STATE
 local st = {
-	ws = 16, wsOn = false,
-	jp = 50, jpOn = false,
-	grav = 196, gravOn = false,
+	ws = 60, wsOn = false,
+	jp = 120, jpOn = false,
+	grav = 50, gravOn = false,
 	infJump = false,
 	noclip = false,
 	antiVoid = false,
 	flying = false, flySpeed = 70, boost = 2.5,
 	af = true,
 	flingDur = 0.8, flingBusy = false,
-	spinning = false,
+	spin = false, spinSpeed = 6,
+	orbit = false, orbitRadius = 8, orbitSpeed = 4,
 	esp = { box = false, name = false, tracer = false, dist = false, team = false },
 	espColor = Color3.fromRGB(180, 90, 255),
-	fullbright = false, nofog = false, xray = false,
+	tracerFrom = "Bottom",
 	antiafk = false,
 	spam = false, spamText = "neked hub", spamDelay = 1,
 	clickTp = false,
@@ -74,7 +72,6 @@ add(RS.Stepped:Connect(function()
 	end
 end))
 
--- anti void
 add(RS.Heartbeat:Connect(function()
 	if not st.antiVoid then return end
 	local hrp = root() if not hrp then return end
@@ -123,11 +120,11 @@ local function startFly()
 		if keys[Enum.KeyCode.LeftControl] then d -= Vector3.yAxis end
 		local m = keys[Enum.KeyCode.LeftShift] and st.boost or 1
 		bv.Velocity = d.Magnitude > 0 and d.Unit * st.flySpeed * m or Vector3.zero
-		bg.CFrame = cam.CFrame
+		if not st.spin then bg.CFrame = cam.CFrame end
 	end)
 end
 
--- ANTIFLING (extreme)
+-- ANTIFLING
 local function neutralize(char)
 	if not st.af or st.flingBusy then return end
 	for _, p in ipairs(char:GetDescendants()) do
@@ -197,12 +194,16 @@ local function allowedStep(dt)
 	return math.max(ws, 16) * dt * 2.2 + 3
 end
 
+local busy = function()
+	return st.flingBusy or st.orbit or (_G.NekedTpBusy == true)
+end
+
 local function hardLock(dt)
-	if not st.af or st.flingBusy or st.spinning then anchor = nil return end
+	if not st.af or busy() then anchor = nil return end
 	local hrp = root() if not hrp then anchor = nil return end
 	local h = hum()
 
-	hrp.AssemblyAngularVelocity = Vector3.zero
+	if not st.spin then hrp.AssemblyAngularVelocity = Vector3.zero end
 	if not st.flying then
 		local move = h and h.MoveDirection or Vector3.zero
 		local vy = hrp.AssemblyLinearVelocity.Y
@@ -223,15 +224,14 @@ local function hardLock(dt)
 end
 
 add(RS.Stepped:Connect(function(_, dt)
-	if not st.af or st.flingBusy then return end
+	if not st.af or busy() then return end
 	local c = plr.Character if c then cleanSelf(c) end
 	hardLock(dt)
 end))
 add(RS.RenderStepped:Connect(function(dt) hardLock(dt) end))
 add(RS.Heartbeat:Connect(function(dt)
 	hardLock(dt)
-	if not st.af or st.flingBusy then return end
-	local c = plr.Character if not c then return end
+	if not st.af or busy() then return end
 	local h = hum() if h then lockStates(h) end
 end))
 
@@ -242,6 +242,18 @@ add(plr.CharacterAdded:Connect(function(c)
 	if h and st.af then lockStates(h) end
 end))
 if hum() and st.af then lockStates(hum()) end
+
+-- safe teleport helper
+local function tpTo(cf)
+	local hrp = root() if not hrp then return end
+	_G.NekedTpBusy = true
+	anchor = nil
+	hrp.CFrame = cf
+	task.delay(0.15, function()
+		anchor = nil
+		_G.NekedTpBusy = false
+	end)
+end
 
 -- FLING
 local function prepTarget(char, on)
@@ -306,28 +318,51 @@ local function flingAll()
 	end
 end
 
--- spin (self troll)
-local spinPart
-local function setSpin(on)
-	st.spinning = on
-	if spinPart then spinPart:Destroy() spinPart = nil end
-	if not on then return end
+-- SPIN (fixed: cframe only, no physics, camera untouched)
+local spinAngle = 0
+add(RS.Heartbeat:Connect(function(dt)
+	if not st.spin then return end
 	local hrp = root() if not hrp then return end
-	spinPart = Instance.new("BodyAngularVelocity")
-	spinPart:SetAttribute("mine", true)
-	spinPart.MaxTorque = Vector3.one * 9e9
-	spinPart.AngularVelocity = Vector3.new(0, 60, 0)
-	spinPart.Parent = hrp
+	local h = hum()
+	if h then h.AutoRotate = false end
+	spinAngle += st.spinSpeed * dt
+	hrp.CFrame = CFrame.new(hrp.Position) * CFrame.Angles(0, spinAngle, 0)
+	hrp.AssemblyAngularVelocity = Vector3.zero
+end))
+
+local function setSpin(on)
+	st.spin = on
+	local h = hum()
+	if h and not on then h.AutoRotate = true end
+	anchor = nil
 end
 
--- ESP
+-- ORBIT target
+local orbitAngle = 0
+add(RS.Heartbeat:Connect(function(dt)
+	if not st.orbit then return end
+	local hrp = root()
+	local p = st.target and Players:FindFirstChild(st.target)
+	local t = p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+	if not (hrp and t) then return end
+	orbitAngle += st.orbitSpeed * dt
+	local off = Vector3.new(math.cos(orbitAngle) * st.orbitRadius, 0, math.sin(orbitAngle) * st.orbitRadius)
+	hrp.CFrame = CFrame.lookAt(t.Position + off, t.Position)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+end))
+
+-- ESP (drawing api + gui fallback)
+local hasDrawing = (typeof(Drawing) == "table" or typeof(Drawing) == "userdata")
+
 local espFolder = Instance.new("Folder")
 espFolder.Name = "\255\254esp"
 espFolder.Parent = (gethui and gethui()) or game:GetService("CoreGui")
 
 local espGui = Instance.new("ScreenGui")
+espGui.Name = "\255\254eg"
 espGui.IgnoreGuiInset = true
 espGui.ResetOnSpawn = false
+espGui.DisplayOrder = 999
 espGui.Parent = espFolder
 
 local espData = {}
@@ -337,7 +372,8 @@ local function clearEsp(p)
 	if not d then return end
 	if d.hl then d.hl:Destroy() end
 	if d.bb then d.bb:Destroy() end
-	if d.tr then d.tr:Destroy() end
+	if d.line then pcall(function() d.line:Remove() end) end
+	if d.frame then d.frame:Destroy() end
 	espData[p] = nil
 end
 
@@ -352,15 +388,17 @@ local function buildEsp(p)
 	d.hl.OutlineColor = Color3.new(1, 1, 1)
 	d.hl.FillTransparency = 0.6
 	d.hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	d.hl.Enabled = false
 	d.hl.Adornee = c
 	d.hl.Parent = espFolder
 
 	local head = c:FindFirstChild("Head")
 	if head then
 		d.bb = Instance.new("BillboardGui")
-		d.bb.Size = UDim2.fromOffset(200, 34)
-		d.bb.StudsOffset = Vector3.new(0, 2.5, 0)
+		d.bb.Size = UDim2.fromOffset(220, 34)
+		d.bb.StudsOffset = Vector3.new(0, 2.6, 0)
 		d.bb.AlwaysOnTop = true
+		d.bb.Enabled = false
 		d.bb.Adornee = head
 		d.bb.Parent = espFolder
 
@@ -370,16 +408,30 @@ local function buildEsp(p)
 		d.txt.Font = Enum.Font.GothamBold
 		d.txt.TextSize = 13
 		d.txt.TextColor3 = Color3.new(1, 1, 1)
-		d.txt.TextStrokeTransparency = 0.4
+		d.txt.TextStrokeTransparency = 0.35
 		d.txt.Parent = d.bb
 	end
 
-	d.tr = Instance.new("Frame")
-	d.tr.AnchorPoint = Vector2.new(0.5, 0)
-	d.tr.BorderSizePixel = 0
-	d.tr.BackgroundColor3 = st.espColor
-	d.tr.Visible = false
-	d.tr.Parent = espGui
+	if hasDrawing then
+		local ok, line = pcall(function() return Drawing.new("Line") end)
+		if ok and line then
+			line.Thickness = 1.5
+			line.Transparency = 1
+			line.Color = st.espColor
+			line.Visible = false
+			d.line = line
+		end
+	end
+	if not d.line then
+		-- gui fallback line
+		d.frame = Instance.new("Frame")
+		d.frame.AnchorPoint = Vector2.new(0.5, 0.5)
+		d.frame.BorderSizePixel = 0
+		d.frame.BackgroundColor3 = st.espColor
+		d.frame.Visible = false
+		d.frame.ZIndex = 10
+		d.frame.Parent = espGui
+	end
 
 	espData[p] = d
 end
@@ -390,70 +442,103 @@ local function espRefresh()
 	end
 end
 
-add(Players.PlayerAdded:Connect(function(p)
-	p.CharacterAdded:Connect(function() task.wait(1) buildEsp(p) end)
-end))
+local function espHookPlayer(p)
+	if p == plr then return end
+	add(p.CharacterAdded:Connect(function()
+		task.wait(1)
+		buildEsp(p)
+	end))
+end
+for _, p in ipairs(Players:GetPlayers()) do espHookPlayer(p) end
+add(Players.PlayerAdded:Connect(espHookPlayer))
 add(Players.PlayerRemoving:Connect(clearEsp))
-for _, p in ipairs(Players:GetPlayers()) do
-	if p ~= plr then
-		p.CharacterAdded:Connect(function() task.wait(1) buildEsp(p) end)
-	end
+
+local function tracerOrigin()
+	local vp = cam.ViewportSize
+	if st.tracerFrom == "Top" then return Vector2.new(vp.X / 2, 0) end
+	if st.tracerFrom == "Center" then return Vector2.new(vp.X / 2, vp.Y / 2) end
+	if st.tracerFrom == "Mouse" then return Vector2.new(mouse.X, mouse.Y) end
+	return Vector2.new(vp.X / 2, vp.Y)
 end
 
 add(RS.RenderStepped:Connect(function()
 	local e = st.esp
-	local anyOn = e.box or e.name or e.tracer
+	local from = tracerOrigin()
+
 	for p, d in pairs(espData) do
 		local c = p.Character
 		local hrp = c and c:FindFirstChild("HumanoidRootPart")
-		local col = e.team and (p.TeamColor and p.TeamColor.Color) or st.espColor
+		local h = c and c:FindFirstChildOfClass("Humanoid")
+		local alive = hrp and h and h.Health > 0
+		local col = st.espColor
+		if e.team and p.Team then col = p.TeamColor.Color end
 
 		if d.hl then
-			d.hl.Enabled = e.box and anyOn
+			d.hl.Enabled = e.box and alive and true or false
 			d.hl.FillColor = col
+			if c and d.hl.Adornee ~= c then d.hl.Adornee = c end
 		end
+
 		if d.bb then
-			d.bb.Enabled = e.name
-			if e.name and d.txt then
+			d.bb.Enabled = e.name and alive and true or false
+			if d.bb.Enabled and d.txt then
 				local txt = p.DisplayName
-				if e.dist and hrp and root() then
-					txt = txt .. " [" .. math.floor((hrp.Position - root().Position).Magnitude) .. "m]"
+				if e.dist and root() then
+					txt = txt .. "  [" .. math.floor((hrp.Position - root().Position).Magnitude) .. "m]"
 				end
 				d.txt.Text = txt
 				d.txt.TextColor3 = col
 			end
+			local head = c and c:FindFirstChild("Head")
+			if head and d.bb.Adornee ~= head then d.bb.Adornee = head end
 		end
-		if d.tr then
-			if e.tracer and hrp then
-				local pos, on = cam:WorldToViewportPoint(hrp.Position)
-				if on then
-					local from = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y)
-					local to = Vector2.new(pos.X, pos.Y)
-					local dir = to - from
-					d.tr.Visible = true
-					d.tr.BackgroundColor3 = col
-					d.tr.Size = UDim2.fromOffset(1, dir.Magnitude)
-					d.tr.Position = UDim2.fromOffset(from.X, from.Y)
-					d.tr.Rotation = math.deg(math.atan2(dir.Y, dir.X)) - 90
-				else
-					d.tr.Visible = false
-				end
+
+		-- tracers
+		local show = e.tracer and alive
+		local sp, on
+		if show then sp, on = cam:WorldToViewportPoint(hrp.Position) end
+
+		if d.line then
+			if show and on then
+				d.line.From = from
+				d.line.To = Vector2.new(sp.X, sp.Y)
+				d.line.Color = col
+				d.line.Visible = true
 			else
-				d.tr.Visible = false
+				d.line.Visible = false
+			end
+		elseif d.frame then
+			if show and on then
+				local to = Vector2.new(sp.X, sp.Y)
+				local dir = to - from
+				local mid = from + dir / 2
+				d.frame.Visible = true
+				d.frame.BackgroundColor3 = col
+				d.frame.Size = UDim2.fromOffset(2, dir.Magnitude)
+				d.frame.Position = UDim2.fromOffset(mid.X, mid.Y)
+				d.frame.Rotation = math.deg(math.atan2(dir.Y, dir.X)) - 90
+			else
+				d.frame.Visible = false
 			end
 		end
 	end
 end))
 
--- lighting
-local savedLight = {
+-- LIGHTING / GRAPHICS
+local saved = {
 	bright = Light.Brightness,
 	clock = Light.ClockTime,
 	fogEnd = Light.FogEnd,
+	fogStart = Light.FogStart,
 	ambient = Light.Ambient,
 	outdoor = Light.OutdoorAmbient,
-	global = Light.GlobalShadows,
+	shadows = Light.GlobalShadows,
+	quality = settings().Rendering.QualityLevel,
 }
+local atmoDensity = {}
+for _, v in ipairs(Light:GetDescendants()) do
+	if v:IsA("Atmosphere") then atmoDensity[v] = v.Density end
+end
 
 local function setFullbright(on)
 	if on then
@@ -463,18 +548,19 @@ local function setFullbright(on)
 		Light.OutdoorAmbient = Color3.new(1, 1, 1)
 		Light.GlobalShadows = false
 	else
-		Light.Brightness = savedLight.bright
-		Light.ClockTime = savedLight.clock
-		Light.Ambient = savedLight.ambient
-		Light.OutdoorAmbient = savedLight.outdoor
-		Light.GlobalShadows = savedLight.global
+		Light.Brightness = saved.bright
+		Light.ClockTime = saved.clock
+		Light.Ambient = saved.ambient
+		Light.OutdoorAmbient = saved.outdoor
+		Light.GlobalShadows = saved.shadows
 	end
 end
 
 local function setNoFog(on)
-	Light.FogEnd = on and 1e6 or savedLight.fogEnd
-	for _, v in ipairs(Light:GetDescendants()) do
-		if v:IsA("Atmosphere") then v.Density = on and 0 or 0.3 end
+	Light.FogEnd = on and 1e6 or saved.fogEnd
+	Light.FogStart = on and 1e6 or saved.fogStart
+	for v, dens in pairs(atmoDensity) do
+		if v and v.Parent then v.Density = on and 0 or dens end
 	end
 end
 
@@ -496,23 +582,46 @@ local function setXray(on)
 	end
 end
 
-local function fpsBoost()
+-- fps boost keeps a backup so graphics can be restored
+local gfxCache = { mat = {}, refl = {}, tex = {}, part = {} }
+local gfxStripped = false
+
+local function fpsBoost(quality)
+	gfxCache = { mat = {}, refl = {}, tex = {}, part = {} }
 	for _, v in ipairs(workspace:GetDescendants()) do
 		if v:IsA("BasePart") and not v:IsDescendantOf(plr.Character) then
+			gfxCache.mat[v] = v.Material
+			gfxCache.refl[v] = v.Reflectance
 			v.Material = Enum.Material.SmoothPlastic
 			v.Reflectance = 0
 		elseif v:IsA("Decal") or v:IsA("Texture") then
+			gfxCache.tex[v] = v.Transparency
 			v.Transparency = 1
 		elseif v:IsA("ParticleEmitter") or v:IsA("Trail") or v:IsA("Smoke")
 			or v:IsA("Fire") or v:IsA("Sparkles") then
+			gfxCache.part[v] = v.Enabled
 			v.Enabled = false
 		end
 	end
 	Light.GlobalShadows = false
-	settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+	if quality and quality > 0 then
+		pcall(function() settings().Rendering.QualityLevel = quality end)
+	end
+	gfxStripped = true
 end
 
--- misc
+local function restoreGfx()
+	for v, m in pairs(gfxCache.mat) do if v and v.Parent then v.Material = m end end
+	for v, r in pairs(gfxCache.refl) do if v and v.Parent then v.Reflectance = r end end
+	for v, t in pairs(gfxCache.tex) do if v and v.Parent then v.Transparency = t end end
+	for v, e in pairs(gfxCache.part) do if v and v.Parent then v.Enabled = e end end
+	gfxCache = { mat = {}, refl = {}, tex = {}, part = {} }
+	Light.GlobalShadows = saved.shadows
+	pcall(function() settings().Rendering.QualityLevel = saved.quality end)
+	gfxStripped = false
+end
+
+-- MISC
 add(plr.Idled:Connect(function()
 	if not st.antiafk then return end
 	VU:CaptureController()
@@ -557,13 +666,6 @@ local function serverHop()
 	notify("hop", "no free servers")
 end
 
-local function tpTo(cf)
-	local hrp = root() if not hrp then return end
-	anchor = nil
-	hrp.CFrame = cf
-end
-
--- click tp
 add(UIS.InputBegan:Connect(function(i, gpe)
 	if gpe then return end
 	if st.clickTp and i.KeyCode == Enum.KeyCode.F then
@@ -573,7 +675,6 @@ add(UIS.InputBegan:Connect(function(i, gpe)
 end))
 add(UIS.InputEnded:Connect(function(i) keys[i.KeyCode] = nil end))
 
--- helpers for player lists
 local function playerNames()
 	local t = {}
 	for _, p in ipairs(Players:GetPlayers()) do
@@ -587,263 +688,419 @@ local function byName(n)
 	end
 end
 
+-- ============ MM2 ============
+local MM2_ID = 142823291
+local isMM2 = (game.PlaceId == MM2_ID)
+
+local mm2 = {
+	esp = false,
+	espChams = true,
+	coinFarm = false, coinDelay = 0.12, coinReturn = true,
+	autoGun = false,
+	killAura = false, auraRange = 18,
+	silentAim = false,
+	notifyRoles = false,
+	data = {},
+	lastRole = "",
+}
+
+local roleColor = {
+	Murderer = Color3.fromRGB(255, 45, 45),
+	Sheriff  = Color3.fromRGB(50, 120, 255),
+	Hero     = Color3.fromRGB(255, 200, 40),
+	Innocent = Color3.fromRGB(60, 235, 120),
+}
+
+local function hasItem(p, n)
+	local c = p.Character
+	local bp = p:FindFirstChildOfClass("Backpack")
+	if c and c:FindFirstChild(n) then return true end
+	if bp and bp:FindFirstChild(n) then return true end
+	return false
+end
+
+local function mm2Role(p)
+	if hasItem(p, "Knife") then return "Murderer" end
+	if hasItem(p, "Gun") then
+		-- sheriff spawns with gun, innocent who picks it up is hero
+		if p:GetAttribute("PickedGun") then return "Hero" end
+		return "Sheriff"
+	end
+	return "Innocent"
+end
+
+local function mm2Clear(p)
+	local d = mm2.data[p]
+	if not d then return end
+	if d.hl then d.hl:Destroy() end
+	if d.bb then d.bb:Destroy() end
+	mm2.data[p] = nil
+end
+
+local function mm2Build(p)
+	local c = p.Character
+	if not c then return end
+	mm2Clear(p)
+	local d = {}
+
+	d.hl = Instance.new("Highlight")
+	d.hl.FillTransparency = 0.55
+	d.hl.OutlineTransparency = 0
+	d.hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	d.hl.Adornee = c
+	d.hl.Enabled = false
+	d.hl.Parent = espFolder
+
+	local head = c:FindFirstChild("Head")
+	if head then
+		d.bb = Instance.new("BillboardGui")
+		d.bb.Size = UDim2.fromOffset(240, 36)
+		d.bb.StudsOffset = Vector3.new(0, 3, 0)
+		d.bb.AlwaysOnTop = true
+		d.bb.Enabled = false
+		d.bb.Adornee = head
+		d.bb.Parent = espFolder
+
+		d.txt = Instance.new("TextLabel")
+		d.txt.Size = UDim2.fromScale(1, 1)
+		d.txt.BackgroundTransparency = 1
+		d.txt.Font = Enum.Font.GothamBold
+		d.txt.TextSize = 14
+		d.txt.TextStrokeTransparency = 0.3
+		d.txt.Parent = d.bb
+	end
+
+	mm2.data[p] = d
+end
+
+local function mm2Refresh()
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= plr then mm2Build(p) end
+	end
+end
+
+if isMM2 then
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= plr then
+			add(p.CharacterAdded:Connect(function() task.wait(1.2) mm2Build(p) end))
+		end
+	end
+	add(Players.PlayerAdded:Connect(function(p)
+		add(p.CharacterAdded:Connect(function() task.wait(1.2) mm2Build(p) end))
+	end))
+	add(Players.PlayerRemoving:Connect(mm2Clear))
+end
+
+add(RS.RenderStepped:Connect(function()
+	if not mm2.esp then
+		for _, d in pairs(mm2.data) do
+			if d.hl then d.hl.Enabled = false end
+			if d.bb then d.bb.Enabled = false end
+		end
+		return
+	end
+	for p, d in pairs(mm2.data) do
+		local c = p.Character
+		local hrp = c and c:FindFirstChild("HumanoidRootPart")
+		local h = c and c:FindFirstChildOfClass("Humanoid")
+		local alive = hrp and h and h.Health > 0
+		local role = mm2Role(p)
+		local col = roleColor[role]
+
+		if d.hl then
+			d.hl.Enabled = alive and mm2.espChams and true or false
+			d.hl.FillColor = col
+			d.hl.OutlineColor = col
+			if c and d.hl.Adornee ~= c then d.hl.Adornee = c end
+		end
+		if d.bb then
+			d.bb.Enabled = alive and true or false
+			if d.txt then
+				local dist = (hrp and root()) and math.floor((hrp.Position - root().Position).Magnitude) or 0
+				d.txt.Text = role:upper() .. "  |  " .. p.DisplayName .. "  [" .. dist .. "m]"
+				d.txt.TextColor3 = col
+			end
+			local head = c and c:FindFirstChild("Head")
+			if head and d.bb.Adornee ~= head then d.bb.Adornee = head end
+		end
+	end
+end))
+
+-- role change notify
+task.spawn(function()
+	while task.wait(1) do
+		if isMM2 and mm2.notifyRoles then
+			local me = mm2Role(plr)
+			if me ~= mm2.lastRole then
+				mm2.lastRole = me
+				local murd, sher
+				for _, p in ipairs(Players:GetPlayers()) do
+					local r = mm2Role(p)
+					if r == "Murderer" then murd = p.DisplayName end
+					if r == "Sheriff" then sher = p.DisplayName end
+				end
+				notify("MM2 | you are " .. me,
+					"murderer: " .. (murd or "?") .. " | sheriff: " .. (sher or "?"))
+			end
+		end
+	end
+end)
+
+local function findRole(r)
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= plr and mm2Role(p) == r then return p end
+	end
+end
+
+-- coins
+local function mm2Coins()
+	local t = {}
+	local cont = workspace:FindFirstChild("CoinContainer")
+	if cont then
+		for _, v in ipairs(cont:GetDescendants()) do
+			if v:IsA("BasePart") then table.insert(t, v) end
+		end
+	end
+	if #t == 0 then
+		for _, v in ipairs(workspace:GetDescendants()) do
+			if v:IsA("BasePart") and (v.Name == "Coin" or v.Name == "Coin_Server") then
+				table.insert(t, v)
+			end
+		end
+	end
+	return t
+end
+
+task.spawn(function()
+	while task.wait(0.2) do
+		if mm2.coinFarm then
+			local hrp = root()
+			if hrp then
+				local home = hrp.CFrame
+				local list = mm2Coins()
+				for _, coin in ipairs(list) do
+					if not mm2.coinFarm then break end
+					hrp = root() if not hrp then break end
+					if coin and coin.Parent then
+						tpTo(coin.CFrame)
+						task.wait(mm2.coinDelay)
+					end
+				end
+				if mm2.coinReturn and root() then tpTo(home) end
+				if #list == 0 then task.wait(2) end
+			end
+		end
+	end
+end)
+
+-- dropped gun
+local function gunDrop()
+	for _, v in ipairs(workspace:GetDescendants()) do
+		if v.Name == "GunDrop" then
+			if v:IsA("BasePart") then return v end
+			local p = v:FindFirstChildWhichIsA("BasePart", true)
+			if p then return p end
+		end
+	end
+end
+
+task.spawn(function()
+	while task.wait(0.4) do
+		if mm2.autoGun and not hasItem(plr, "Gun") and not hasItem(plr, "Knife") then
+			local g = gunDrop()
+			if g then
+				local hrp = root()
+				if hrp then
+					local home = hrp.CFrame
+					tpTo(g.CFrame)
+					task.wait(0.35)
+					plr:SetAttribute("PickedGun", true)
+					tpTo(home)
+				end
+			end
+		end
+	end
+end)
+
+-- knife stab (fires every remote inside the knife)
+local function stab()
+	local c = plr.Character
+	local k = c and c:FindFirstChild("Knife")
+	if not k then return false end
+	for _, r in ipairs(k:GetDescendants()) do
+		if r:IsA("RemoteEvent") then pcall(function() r:FireServer("Slash") end) end
+		if r:IsA("RemoteFunction") then pcall(function() r:InvokeServer("Slash") end) end
+	end
+	return true
+end
+
+-- gun shot
+local function shootAt(pos)
+	local c = plr.Character
+	local g = c and c:FindFirstChild("Gun")
+	if not g then return false end
+	local ok = pcall(function()
+		g.KnifeLocal.CreateBeam.RemoteFunction:InvokeServer(1, pos, "AH2")
+	end)
+	if ok then return true end
+	for _, r in ipairs(g:GetDescendants()) do
+		if r:IsA("RemoteFunction") then
+			if pcall(function() r:InvokeServer(1, pos, "AH2") end) then return true end
+		end
+	end
+	return false
+end
+
+-- kill aura (murderer)
+task.spawn(function()
+	while task.wait(0.15) do
+		if mm2.killAura and hasItem(plr, "Knife") then
+			local hrp = root()
+			if hrp then
+				for _, p in ipairs(Players:GetPlayers()) do
+					if p == plr then continue end
+					local c = p.Character
+					local t = c and c:FindFirstChild("HumanoidRootPart")
+					local h = c and c:FindFirstChildOfClass("Humanoid")
+					if t and h and h.Health > 0 then
+						if (t.Position - hrp.Position).Magnitude <= mm2.auraRange then
+							local home = hrp.CFrame
+							tpTo(t.CFrame * CFrame.new(0, 0, 1.5))
+							task.wait(0.08)
+							stab()
+							task.wait(0.08)
+							if root() then tpTo(home) end
+						end
+					end
+				end
+			end
+		end
+	end
+end)
+
 -- WINDOW
 local Window = WindUI:CreateWindow({
 	Title = "Neked Hub",
 	Icon = "skull",
 	Author = "neked",
 	Folder = "NekedHub",
-	Size = UDim2.fromOffset(580, 460),
+	Size = UDim2.fromOffset(600, 470),
 	Transparent = true,
 	Theme = "Dark",
-	SideBarWidth = 160,
+	SideBarWidth = 165,
 	HideSearchBar = false,
 })
 
 Window:SetToggleKey(Enum.KeyCode.Insert)
+WindUI:Notify({ Title = "Neked Hub", Content = "loaded. Insert - open/close", Duration = 5 })
 
-WindUI:Notify({
-	Title = "Neked Hub",
-	Content = "loaded. Insert - open/close",
-	Duration = 5,
-})
-
--- MAIN TAB
+-- MAIN
 local MainTab = Window:Tab({ Title = "Main", Icon = "house" })
-
 MainTab:Paragraph({
-	Title = "Neked Hub",
-	Desc = "universal script. Insert - open/close ui. F - click tp (if on).",
+	Title = "Neked Hub v2",
+	Desc = "Insert - open/close ui. F - click tp (if enabled)." ..
+		(isMM2 and " MM2 detected, mm2 tab is active." or " mm2 tab works only in Murder Mystery 2."),
 })
+MainTab:Button({ Title = "Rejoin server", Icon = "refresh-cw",
+	Callback = function() TPS:Teleport(game.PlaceId, plr) end })
+MainTab:Button({ Title = "Server hop", Icon = "shuffle",
+	Callback = function() task.spawn(serverHop) end })
+MainTab:Button({ Title = "Copy Job ID", Icon = "copy",
+	Callback = function() if setclipboard then setclipboard(game.JobId) notify("copied", game.JobId) end end })
+MainTab:Button({ Title = "Respawn", Icon = "heart",
+	Callback = function() local h = hum() if h then h.Health = 0 end end })
 
-MainTab:Button({
-	Title = "Rejoin server",
-	Icon = "refresh-cw",
-	Callback = function() TPS:Teleport(game.PlaceId, plr) end,
-})
-MainTab:Button({
-	Title = "Server hop",
-	Icon = "shuffle",
-	Callback = function() task.spawn(serverHop) end,
-})
-MainTab:Button({
-	Title = "Copy Job ID",
-	Icon = "copy",
-	Callback = function()
-		if setclipboard then setclipboard(game.JobId) notify("copied", game.JobId) end
-	end,
-})
-MainTab:Button({
-	Title = "Respawn",
-	Icon = "heart",
-	Callback = function() local h = hum() if h then h.Health = 0 end end,
-})
-
--- PLAYER TAB
+-- PLAYER
 local PlayerTab = Window:Tab({ Title = "Player", Icon = "user" })
-
 PlayerTab:Section({ Title = "Movement" })
-
-PlayerTab:Toggle({
-	Title = "WalkSpeed",
-	Value = false,
-	Callback = function(v)
-		st.wsOn = v
-		if not v then local h = hum() if h then h.WalkSpeed = 16 end end
-	end,
-})
-PlayerTab:Slider({
-	Title = "Speed value",
-	Step = 1,
-	Value = { Min = 16, Max = 500, Default = 60 },
-	Callback = function(v) st.ws = v end,
-})
-
-PlayerTab:Toggle({
-	Title = "JumpPower",
-	Value = false,
+PlayerTab:Toggle({ Title = "WalkSpeed", Value = false,
+	Callback = function(v) st.wsOn = v if not v then local h = hum() if h then h.WalkSpeed = 16 end end end })
+PlayerTab:Slider({ Title = "Speed value", Step = 1,
+	Value = { Min = 16, Max = 500, Default = 60 }, Callback = function(v) st.ws = v end })
+PlayerTab:Toggle({ Title = "JumpPower", Value = false,
 	Callback = function(v)
 		st.jpOn = v
-		if not v then
-			local h = hum()
-			if h then if h.UseJumpPower then h.JumpPower = 50 else h.JumpHeight = 7.2 end end
-		end
-	end,
-})
-PlayerTab:Slider({
-	Title = "Jump value",
-	Step = 1,
-	Value = { Min = 50, Max = 500, Default = 120 },
-	Callback = function(v) st.jp = v end,
-})
-
-PlayerTab:Toggle({
-	Title = "Custom gravity",
-	Value = false,
-	Callback = function(v)
-		st.gravOn = v
-		if not v then workspace.Gravity = 196.2 end
-	end,
-})
-PlayerTab:Slider({
-	Title = "Gravity value",
-	Step = 1,
-	Value = { Min = 0, Max = 400, Default = 50 },
-	Callback = function(v) st.grav = v end,
-})
+		if not v then local h = hum()
+			if h then if h.UseJumpPower then h.JumpPower = 50 else h.JumpHeight = 7.2 end end end
+	end })
+PlayerTab:Slider({ Title = "Jump value", Step = 1,
+	Value = { Min = 50, Max = 500, Default = 120 }, Callback = function(v) st.jp = v end })
+PlayerTab:Toggle({ Title = "Custom gravity", Value = false,
+	Callback = function(v) st.gravOn = v if not v then workspace.Gravity = 196.2 end end })
+PlayerTab:Slider({ Title = "Gravity value", Step = 1,
+	Value = { Min = 0, Max = 400, Default = 50 }, Callback = function(v) st.grav = v end })
 
 PlayerTab:Section({ Title = "Abilities" })
+PlayerTab:Toggle({ Title = "Infinite jump", Value = false, Callback = function(v) st.infJump = v end })
+PlayerTab:Toggle({ Title = "Noclip", Value = false, Callback = function(v) st.noclip = v end })
+PlayerTab:Toggle({ Title = "Anti void", Desc = "tp up before falling out of map", Value = false,
+	Callback = function(v) st.antiVoid = v end })
 
-PlayerTab:Toggle({
-	Title = "Infinite jump",
-	Value = false,
-	Callback = function(v) st.infJump = v end,
-})
-PlayerTab:Toggle({
-	Title = "Noclip",
-	Value = false,
-	Callback = function(v) st.noclip = v end,
-})
-PlayerTab:Toggle({
-	Title = "Anti void",
-	Desc = "tp up before falling out of map",
-	Value = false,
-	Callback = function(v) st.antiVoid = v end,
-})
-
--- FLY TAB
+-- FLY
 local FlyTab = Window:Tab({ Title = "Fly", Icon = "plane" })
+FlyTab:Toggle({ Title = "Fly", Desc = "WASD + Space/Ctrl, LeftShift - boost", Value = false,
+	Callback = function(v) if v then startFly() else stopFly() end end })
+FlyTab:Slider({ Title = "Fly speed", Step = 1,
+	Value = { Min = 10, Max = 500, Default = 70 }, Callback = function(v) st.flySpeed = v end })
+FlyTab:Slider({ Title = "Boost multiplier", Step = 0.5,
+	Value = { Min = 1, Max = 10, Default = 2.5 }, Callback = function(v) st.boost = v end })
 
-FlyTab:Toggle({
-	Title = "Fly",
-	Desc = "WASD + Space/Ctrl, LeftShift - boost",
-	Value = false,
-	Callback = function(v) if v then startFly() else stopFly() end end,
-})
-FlyTab:Slider({
-	Title = "Fly speed",
-	Step = 1,
-	Value = { Min = 10, Max = 500, Default = 70 },
-	Callback = function(v) st.flySpeed = v end,
-})
-FlyTab:Slider({
-	Title = "Boost multiplier",
-	Step = 0.5,
-	Value = { Min = 1, Max = 10, Default = 2.5 },
-	Callback = function(v) st.boost = v end,
-})
-
--- TROLL TAB
+-- TROLL
 local TrollTab = Window:Tab({ Title = "Troll", Icon = "skull" })
-
 TrollTab:Section({ Title = "Antifling" })
-
-TrollTab:Toggle({
-	Title = "Antifling EXTREME",
-	Desc = "on by default, turn off only if it breaks the game",
-	Value = true,
-	Callback = function(v)
-		st.af = v
-		anchor = nil
-		if v then local h = hum() if h then lockStates(h) end end
-	end,
-})
+TrollTab:Toggle({ Title = "Antifling EXTREME", Desc = "on by default", Value = true,
+	Callback = function(v) st.af = v anchor = nil if v then local h = hum() if h then lockStates(h) end end end })
 
 TrollTab:Section({ Title = "Fling" })
-
-local targetDrop
-targetDrop = TrollTab:Dropdown({
-	Title = "Target",
-	Values = playerNames(),
-	Value = nil,
-	Callback = function(v) st.target = v end,
-})
-
-TrollTab:Button({
-	Title = "Refresh list",
-	Icon = "refresh-cw",
-	Callback = function()
-		pcall(function() targetDrop:Refresh(playerNames()) end)
-	end,
-})
-
-TrollTab:Slider({
-	Title = "Fling duration",
-	Step = 0.1,
-	Value = { Min = 0.2, Max = 3, Default = 0.8 },
-	Callback = function(v) st.flingDur = v end,
-})
-
-TrollTab:Button({
-	Title = "FLING TARGET",
-	Icon = "zap",
+local targetDrop = TrollTab:Dropdown({ Title = "Target", Values = playerNames(), Value = nil,
+	Callback = function(v) st.target = v end })
+TrollTab:Button({ Title = "Refresh list", Icon = "refresh-cw",
+	Callback = function() pcall(function() targetDrop:Refresh(playerNames()) end) end })
+TrollTab:Slider({ Title = "Fling duration", Step = 0.1,
+	Value = { Min = 0.2, Max = 3, Default = 0.8 }, Callback = function(v) st.flingDur = v end })
+TrollTab:Button({ Title = "FLING TARGET", Icon = "zap",
 	Callback = function()
 		local p = st.target and byName(st.target)
 		if p and p.Character then task.spawn(flingAt, p.Character) else notify("fling", "no target") end
-	end,
-})
-TrollTab:Button({
-	Title = "FLING ALL",
-	Icon = "tornado",
-	Callback = function() task.spawn(flingAll) end,
-})
+	end })
+TrollTab:Button({ Title = "FLING ALL", Icon = "tornado",
+	Callback = function() task.spawn(flingAll) end })
 
-TrollTab:Section({ Title = "Other" })
-
-TrollTab:Toggle({
-	Title = "Spin self",
-	Value = false,
-	Callback = setSpin,
-})
-TrollTab:Button({
-	Title = "Bring me to target",
-	Icon = "move",
+TrollTab:Section({ Title = "Movement troll" })
+TrollTab:Toggle({ Title = "Spin", Desc = "cframe spin, no physics blur", Value = false, Callback = setSpin })
+TrollTab:Slider({ Title = "Spin speed", Step = 1,
+	Value = { Min = 1, Max = 40, Default = 6 }, Callback = function(v) st.spinSpeed = v end })
+TrollTab:Toggle({ Title = "Orbit target", Value = false,
+	Callback = function(v) st.orbit = v anchor = nil end })
+TrollTab:Slider({ Title = "Orbit radius", Step = 1,
+	Value = { Min = 3, Max = 40, Default = 8 }, Callback = function(v) st.orbitRadius = v end })
+TrollTab:Slider({ Title = "Orbit speed", Step = 1,
+	Value = { Min = 1, Max = 20, Default = 4 }, Callback = function(v) st.orbitSpeed = v end })
+TrollTab:Button({ Title = "Bring me to target", Icon = "move",
 	Callback = function()
 		local p = st.target and byName(st.target)
 		local t = p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
 		if t then tpTo(t.CFrame * CFrame.new(0, 0, 3)) end
-	end,
-})
+	end })
 
--- TELEPORT TAB
+-- TELEPORT
 local TpTab = Window:Tab({ Title = "Teleport", Icon = "map-pin" })
-
-TpTab:Toggle({
-	Title = "Click TP (press F)",
-	Value = false,
-	Callback = function(v) st.clickTp = v end,
-})
-
-local tpDrop
-tpDrop = TpTab:Dropdown({
-	Title = "Teleport to player",
-	Values = playerNames(),
-	Value = nil,
+TpTab:Toggle({ Title = "Click TP (press F)", Value = false, Callback = function(v) st.clickTp = v end })
+local tpDrop = TpTab:Dropdown({ Title = "Teleport to player", Values = playerNames(), Value = nil,
 	Callback = function(v)
 		local p = byName(v)
 		local t = p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
 		if t then tpTo(t.CFrame * CFrame.new(0, 0, 4)) end
-	end,
-})
-TpTab:Button({
-	Title = "Refresh players",
-	Icon = "refresh-cw",
-	Callback = function() pcall(function() tpDrop:Refresh(playerNames()) end) end,
-})
+	end })
+TpTab:Button({ Title = "Refresh players", Icon = "refresh-cw",
+	Callback = function() pcall(function() tpDrop:Refresh(playerNames()) end) end })
 
 TpTab:Section({ Title = "Waypoints" })
-
 local wpName = "point"
 local wpDrop
-
-TpTab:Input({
-	Title = "Waypoint name",
-	Placeholder = "name...",
-	Callback = function(v) wpName = v end,
-})
-TpTab:Button({
-	Title = "Save current position",
-	Icon = "bookmark",
+TpTab:Input({ Title = "Waypoint name", Placeholder = "name...",
+	Callback = function(v) wpName = v end })
+TpTab:Button({ Title = "Save current position", Icon = "bookmark",
 	Callback = function()
 		local hrp = root() if not hrp then return end
 		st.waypoints[wpName] = hrp.CFrame
@@ -851,161 +1108,223 @@ TpTab:Button({
 		for k in pairs(st.waypoints) do table.insert(names, k) end
 		pcall(function() wpDrop:Refresh(names) end)
 		notify("waypoint", "saved: " .. wpName)
-	end,
-})
-wpDrop = TpTab:Dropdown({
-	Title = "Go to waypoint",
-	Values = {},
-	Value = nil,
-	Callback = function(v)
-		if st.waypoints[v] then tpTo(st.waypoints[v]) end
-	end,
-})
+	end })
+wpDrop = TpTab:Dropdown({ Title = "Go to waypoint", Values = {}, Value = nil,
+	Callback = function(v) if st.waypoints[v] then tpTo(st.waypoints[v]) end end })
 
--- VISUALS TAB
+-- VISUALS
 local VisTab = Window:Tab({ Title = "Visuals", Icon = "eye" })
-
 VisTab:Section({ Title = "ESP" })
-
-VisTab:Toggle({
-	Title = "Box / Highlight ESP",
-	Value = false,
-	Callback = function(v) st.esp.box = v if v then espRefresh() end end,
-})
-VisTab:Toggle({
-	Title = "Name ESP",
-	Value = false,
-	Callback = function(v) st.esp.name = v if v then espRefresh() end end,
-})
-VisTab:Toggle({
-	Title = "Tracers",
-	Value = false,
-	Callback = function(v) st.esp.tracer = v if v then espRefresh() end end,
-})
-VisTab:Toggle({
-	Title = "Show distance",
-	Value = false,
-	Callback = function(v) st.esp.dist = v end,
-})
-VisTab:Toggle({
-	Title = "Team color",
-	Value = false,
-	Callback = function(v) st.esp.team = v end,
-})
-VisTab:Colorpicker({
-	Title = "ESP color",
-	Default = Color3.fromRGB(180, 90, 255),
-	Callback = function(c) st.espColor = c end,
-})
-VisTab:Button({
-	Title = "Rebuild ESP",
-	Icon = "refresh-cw",
-	Callback = espRefresh,
-})
+VisTab:Toggle({ Title = "Chams / Box ESP", Value = false,
+	Callback = function(v) st.esp.box = v if v then espRefresh() end end })
+VisTab:Toggle({ Title = "Name ESP", Value = false,
+	Callback = function(v) st.esp.name = v if v then espRefresh() end end })
+VisTab:Toggle({ Title = "Tracers", Value = false,
+	Callback = function(v) st.esp.tracer = v if v then espRefresh() end end })
+VisTab:Dropdown({ Title = "Tracer origin", Values = { "Bottom", "Center", "Top", "Mouse" }, Value = "Bottom",
+	Callback = function(v) st.tracerFrom = v end })
+VisTab:Toggle({ Title = "Show distance", Value = false, Callback = function(v) st.esp.dist = v end })
+VisTab:Toggle({ Title = "Team color", Value = false, Callback = function(v) st.esp.team = v end })
+VisTab:Colorpicker({ Title = "ESP color", Default = Color3.fromRGB(180, 90, 255),
+	Callback = function(c) st.espColor = c end })
+VisTab:Button({ Title = "Rebuild ESP", Icon = "refresh-cw", Callback = espRefresh })
+VisTab:Paragraph({ Title = "Tracers info",
+	Desc = hasDrawing and "Drawing API found, tracers are native."
+		or "No Drawing API, using gui fallback lines." })
 
 VisTab:Section({ Title = "World" })
+VisTab:Toggle({ Title = "Fullbright", Value = false, Callback = function(v) setFullbright(v) end })
+VisTab:Toggle({ Title = "No fog", Value = false, Callback = function(v) setNoFog(v) end })
+VisTab:Toggle({ Title = "X-Ray", Value = false, Callback = function(v) setXray(v) end })
+VisTab:Slider({ Title = "Field of view", Step = 1,
+	Value = { Min = 40, Max = 120, Default = 70 }, Callback = function(v) cam.FieldOfView = v end })
 
-VisTab:Toggle({
-	Title = "Fullbright",
-	Value = false,
-	Callback = function(v) st.fullbright = v setFullbright(v) end,
-})
-VisTab:Toggle({
-	Title = "No fog",
-	Value = false,
-	Callback = function(v) st.nofog = v setNoFog(v) end,
-})
-VisTab:Toggle({
-	Title = "X-Ray",
-	Value = false,
-	Callback = function(v) st.xray = v setXray(v) end,
-})
-VisTab:Slider({
-	Title = "Field of view",
-	Step = 1,
-	Value = { Min = 40, Max = 120, Default = 70 },
-	Callback = function(v) cam.FieldOfView = v end,
-})
-VisTab:Button({
-	Title = "FPS boost (strip graphics)",
-	Icon = "gauge",
-	Callback = fpsBoost,
+VisTab:Section({ Title = "Performance" })
+local qLevel = 0
+VisTab:Slider({ Title = "Quality level (0 = do not touch)", Step = 1,
+	Value = { Min = 0, Max = 21, Default = 0 }, Callback = function(v) qLevel = v end })
+VisTab:Button({ Title = "FPS boost (strip graphics)", Icon = "gauge",
+	Callback = function() fpsBoost(qLevel) notify("fps boost", "applied, restore button below") end })
+VisTab:Button({ Title = "Restore graphics", Icon = "undo-2",
+	Callback = function() restoreGfx() notify("graphics", "restored") end })
+
+-- MM2
+local MM2Tab = Window:Tab({ Title = "MM2", Icon = "knife" })
+
+MM2Tab:Paragraph({
+	Title = isMM2 and "Murder Mystery 2 detected" or "Not in MM2",
+	Desc = isMM2 and "all functions are active."
+		or "you are not in Murder Mystery 2, these functions will do nothing.",
 })
 
--- MISC TAB
+MM2Tab:Section({ Title = "Role ESP" })
+MM2Tab:Toggle({ Title = "Role ESP", Desc = "red - murderer, blue - sheriff, green - innocent", Value = false,
+	Callback = function(v) mm2.esp = v if v then mm2Refresh() end end })
+MM2Tab:Toggle({ Title = "Chams", Value = true, Callback = function(v) mm2.espChams = v end })
+MM2Tab:Toggle({ Title = "Notify roles on round start", Value = false,
+	Callback = function(v) mm2.notifyRoles = v end })
+MM2Tab:Button({ Title = "Rebuild MM2 ESP", Icon = "refresh-cw", Callback = mm2Refresh })
+MM2Tab:Button({ Title = "Who is who (print roles)", Icon = "list",
+	Callback = function()
+		local m, s = findRole("Murderer"), findRole("Sheriff")
+		notify("MM2 roles",
+			"murderer: " .. (m and m.DisplayName or "none") ..
+			" | sheriff: " .. (s and s.DisplayName or "none"))
+	end })
+
+MM2Tab:Section({ Title = "Coins" })
+MM2Tab:Toggle({ Title = "Auto farm coins", Value = false,
+	Callback = function(v) mm2.coinFarm = v end })
+MM2Tab:Slider({ Title = "Coin delay", Step = 0.02,
+	Value = { Min = 0.04, Max = 1, Default = 0.12 }, Callback = function(v) mm2.coinDelay = v end })
+MM2Tab:Toggle({ Title = "Return to start position", Value = true,
+	Callback = function(v) mm2.coinReturn = v end })
+MM2Tab:Button({ Title = "Collect all coins once", Icon = "coins",
+	Callback = function()
+		task.spawn(function()
+			local hrp = root() if not hrp then return end
+			local home = hrp.CFrame
+			local list = mm2Coins()
+			if #list == 0 then notify("coins", "no coins found") return end
+			for _, coin in ipairs(list) do
+				if coin and coin.Parent then tpTo(coin.CFrame) task.wait(mm2.coinDelay) end
+			end
+			tpTo(home)
+			notify("coins", "collected " .. #list)
+		end)
+	end })
+
+MM2Tab:Section({ Title = "Sheriff / Gun" })
+MM2Tab:Toggle({ Title = "Auto grab dropped gun", Value = false,
+	Callback = function(v) mm2.autoGun = v end })
+MM2Tab:Button({ Title = "Grab gun now", Icon = "crosshair",
+	Callback = function()
+		local g = gunDrop()
+		if not g then notify("gun", "no dropped gun") return end
+		task.spawn(function()
+			local hrp = root() if not hrp then return end
+			local home = hrp.CFrame
+			tpTo(g.CFrame)
+			task.wait(0.4)
+			plr:SetAttribute("PickedGun", true)
+			tpTo(home)
+		end)
+	end })
+MM2Tab:Button({ Title = "Shoot murderer", Icon = "target",
+	Callback = function()
+		local m = findRole("Murderer")
+		local t = m and m.Character and m.Character:FindFirstChild("HumanoidRootPart")
+		if not t then notify("gun", "no murderer found") return end
+		if not shootAt(t.Position) then notify("gun", "you have no gun") end
+	end })
+
+MM2Tab:Section({ Title = "Murderer" })
+MM2Tab:Toggle({ Title = "Kill aura", Desc = "only works while holding the knife", Value = false,
+	Callback = function(v) mm2.killAura = v end })
+MM2Tab:Slider({ Title = "Aura range", Step = 1,
+	Value = { Min = 5, Max = 60, Default = 18 }, Callback = function(v) mm2.auraRange = v end })
+MM2Tab:Button({ Title = "Kill sheriff", Icon = "swords",
+	Callback = function()
+		local s = findRole("Sheriff") or findRole("Hero")
+		local t = s and s.Character and s.Character:FindFirstChild("HumanoidRootPart")
+		if not t then notify("mm2", "no sheriff") return end
+		task.spawn(function()
+			local hrp = root() if not hrp then return end
+			local home = hrp.CFrame
+			tpTo(t.CFrame * CFrame.new(0, 0, 1.5))
+			task.wait(0.1)
+			if not stab() then notify("mm2", "you have no knife") end
+			task.wait(0.1)
+			tpTo(home)
+		end)
+	end })
+MM2Tab:Button({ Title = "Kill all", Icon = "skull",
+	Callback = function()
+		task.spawn(function()
+			if not hasItem(plr, "Knife") then notify("mm2", "you have no knife") return end
+			local hrp = root() if not hrp then return end
+			local home = hrp.CFrame
+			for _, p in ipairs(Players:GetPlayers()) do
+				if p == plr then continue end
+				local t = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+				local h = p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+				if t and h and h.Health > 0 then
+					tpTo(t.CFrame * CFrame.new(0, 0, 1.5))
+					task.wait(0.12)
+					stab()
+					task.wait(0.12)
+				end
+			end
+			tpTo(home)
+		end)
+	end })
+
+MM2Tab:Section({ Title = "Teleports" })
+MM2Tab:Button({ Title = "TP to murderer", Icon = "map-pin",
+	Callback = function()
+		local m = findRole("Murderer")
+		local t = m and m.Character and m.Character:FindFirstChild("HumanoidRootPart")
+		if t then tpTo(t.CFrame * CFrame.new(0, 0, 5)) else notify("mm2", "no murderer") end
+	end })
+MM2Tab:Button({ Title = "TP to sheriff", Icon = "map-pin",
+	Callback = function()
+		local s = findRole("Sheriff") or findRole("Hero")
+		local t = s and s.Character and s.Character:FindFirstChild("HumanoidRootPart")
+		if t then tpTo(t.CFrame * CFrame.new(0, 0, 5)) else notify("mm2", "no sheriff") end
+	end })
+MM2Tab:Button({ Title = "Safe spot (high up)", Icon = "arrow-up",
+	Callback = function()
+		local hrp = root() if not hrp then return end
+		tpTo(CFrame.new(hrp.Position + Vector3.new(0, 350, 0)))
+		notify("mm2", "turn on fly so you do not fall")
+	end })
+MM2Tab:Button({ Title = "Hide under map", Icon = "arrow-down",
+	Callback = function()
+		local hrp = root() if not hrp then return end
+		tpTo(CFrame.new(hrp.Position - Vector3.new(0, 60, 0)))
+	end })
+
+-- MISC
 local MiscTab = Window:Tab({ Title = "Misc", Icon = "settings" })
-
-MiscTab:Toggle({
-	Title = "Anti AFK",
-	Value = false,
-	Callback = function(v) st.antiafk = v end,
-})
-
+MiscTab:Toggle({ Title = "Anti AFK", Value = false, Callback = function(v) st.antiafk = v end })
 MiscTab:Section({ Title = "Chat spam" })
-
-MiscTab:Input({
-	Title = "Spam text",
-	Placeholder = "text...",
-	Value = "neked hub",
-	Callback = function(v) st.spamText = v end,
-})
-MiscTab:Slider({
-	Title = "Delay (sec)",
-	Step = 0.5,
-	Value = { Min = 0.5, Max = 10, Default = 1 },
-	Callback = function(v) st.spamDelay = v end,
-})
-MiscTab:Toggle({
-	Title = "Spam chat",
-	Value = false,
-	Callback = function(v) st.spam = v end,
-})
+MiscTab:Input({ Title = "Spam text", Placeholder = "text...", Value = "neked hub",
+	Callback = function(v) st.spamText = v end })
+MiscTab:Slider({ Title = "Delay (sec)", Step = 0.5,
+	Value = { Min = 0.5, Max = 10, Default = 1 }, Callback = function(v) st.spamDelay = v end })
+MiscTab:Toggle({ Title = "Spam chat", Value = false, Callback = function(v) st.spam = v end })
 
 MiscTab:Section({ Title = "Tools" })
-
-MiscTab:Button({
-	Title = "Infinite yield",
-	Icon = "terminal",
+MiscTab:Button({ Title = "Infinite yield", Icon = "terminal",
 	Callback = function()
 		loadstring(game:HttpGet("https://raw.githubusercontent.com/EdgeIY/infiniteyield/master/source"))()
-	end,
-})
-MiscTab:Button({
-	Title = "Dex explorer",
-	Icon = "folder",
+	end })
+MiscTab:Button({ Title = "Dex explorer", Icon = "folder",
 	Callback = function()
 		loadstring(game:HttpGet("https://raw.githubusercontent.com/peyton2465/Dex/master/out.lua"))()
-	end,
-})
-MiscTab:Button({
-	Title = "Remote spy",
-	Icon = "radio",
+	end })
+MiscTab:Button({ Title = "Remote spy", Icon = "radio",
 	Callback = function()
 		loadstring(game:HttpGet("https://raw.githubusercontent.com/78n/SimpleSpy/main/SimpleSpySource.lua"))()
-	end,
-})
+	end })
 
--- SETTINGS TAB
+-- SETTINGS
 local SetTab = Window:Tab({ Title = "Settings", Icon = "wrench" })
+SetTab:Keybind({ Title = "UI toggle key", Value = "Insert",
+	Callback = function(v) pcall(function() Window:SetToggleKey(Enum.KeyCode[v]) end) end })
 
-SetTab:Keybind({
-	Title = "UI toggle key",
-	Value = "Insert",
-	Callback = function(v)
-		pcall(function() Window:SetToggleKey(Enum.KeyCode[v]) end)
-	end,
-})
-SetTab:Dropdown({
-	Title = "Theme",
-	Values = { "Dark", "Light", "Rose", "Plant", "Ocean", "Indigo" },
-	Value = "Dark",
-	Callback = function(v) pcall(function() WindUI:SetTheme(v) end) end,
-})
-SetTab:Button({
-	Title = "Unload hub",
-	Icon = "shredder",
-	Callback = function() getgenv().NekedUnload() end,
-})
+local themes = {
+	"Dark", "Light", "Rose", "Plant", "Red", "Indigo", "Sky", "Violet",
+	"Amber", "Emerald", "Midnight", "Crimson", "MonokaiPro", "CottonCandy",
+	"Mellowsi", "Rainbow",
+}
+SetTab:Dropdown({ Title = "Theme", Values = themes, Value = "Dark",
+	Callback = function(v) pcall(function() WindUI:SetTheme(v) end) end })
+SetTab:Slider({ Title = "UI scale", Step = 0.05,
+	Value = { Min = 0.5, Max = 1.5, Default = 1 },
+	Callback = function(v) pcall(function() Window:SetUIScale(v) end) end })
+SetTab:Button({ Title = "Unload hub", Icon = "shredder",
+	Callback = function() getgenv().NekedUnload() end })
 
 Window:SelectTab(1)
 
@@ -1013,14 +1332,21 @@ Window:SelectTab(1)
 getgenv().NekedUnload = function()
 	stopFly()
 	setSpin(false)
+	st.orbit = false
 	setFullbright(false)
 	setNoFog(false)
 	setXray(false)
+	if gfxStripped then restoreGfx() end
 	st.af = false
 	st.noclip = false
 	st.spam = false
+	mm2.esp = false
+	mm2.coinFarm = false
+	mm2.killAura = false
+	mm2.autoGun = false
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	for p in pairs(espData) do clearEsp(p) end
+	for p in pairs(mm2.data) do mm2Clear(p) end
 	if espFolder then espFolder:Destroy() end
 	pcall(function() Window:Destroy() end)
 	getgenv().NekedUnload = nil
